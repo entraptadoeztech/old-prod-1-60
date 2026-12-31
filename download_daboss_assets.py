@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-Download every asset listed in Prodigy.Assets and mirror it into a local folder
-using the exact relative paths the client builds at runtime.
+Download every asset listed in Prodigy.Assets, plus direct asset URLs and
+CDN-relative file paths referenced elsewhere in game.min.js, and mirror them
+into a local folder using the paths the client builds at runtime.
 
 The asset table lives in <version>/js/game.min.js:
 
@@ -24,12 +25,17 @@ relative paths:
 A few entries use an absolute `base` (the login atlas points at jsDelivr); those
 are fetched from their absolute URL but still written under the matching
 images/... path, so the result is a drop-in replacement for the CDN root.
+Relative asset paths are downloaded from the Prodigy CDN by default; use
+`--base` to override it. The asset folder is discovered from the version's
+loader routes or, when unavailable, from structured paths in its asset table.
 
 Examples:
     ./download_daboss_assets.py
     ./download_daboss_assets.py --version 1-39-0
+    ./download_daboss_assets.py --version 4-10-0
     ./download_daboss_assets.py --dry-run --list-files
     ./download_daboss_assets.py --types atlas,json --jobs 16
+    ./download_daboss_assets.py --skip-existing
 """
 
 from __future__ import annotations
@@ -55,8 +61,66 @@ except ImportError:  # pragma: no cover
 
 REPO_ROOT = Path(__file__).resolve().parent
 DEFAULT_VERSION = "1-39-0"
+DEFAULT_ASSETS_LOCATION = "https://cdn.prodigygame.com/game/assets/"
 
-ASSET_TYPES = {"atlas", "json", "sprite", "spritesheet", "sfx", "bgm", "spine"}
+ASSET_TYPES = {
+    "atlas",
+    "bitmapFont",
+    "image",
+    "json",
+    "images",
+    "local",
+    "localAtlas",
+    "script",
+    "singleImage",
+    "sprite",
+    "spritesheet",
+    "sfx",
+    "bgm",
+    "audio",
+    "spine",
+    "tileset",
+    "tiledMap",
+    "streamedMap",
+    "tileset-data",
+    "tilesetdata",
+}
+ASSET_FILE_EXTENSIONS = {
+    ".atlas",
+    ".avif",
+    ".bin",
+    ".css",
+    ".fnt",
+    ".gif",
+    ".jpeg",
+    ".jpg",
+    ".js",
+    ".json",
+    ".mp3",
+    ".mp4",
+    ".ogg",
+    ".png",
+    ".svg",
+    ".ttf",
+    ".wav",
+    ".webp",
+    ".webm",
+    ".woff",
+    ".woff2",
+    ".xml",
+}
+ASSET_PATH_PREFIXES = ("audio/", "fonts/", "images/", "v1/")
+ASSET_ROOT_ROUTES = (
+    "atlases/",
+    "audio/",
+    "bitmap-fonts/",
+    "data/game/streamed-map/",
+    "single-images/",
+    "spine/",
+    "spritesheets/",
+    "tiled-data/",
+    "tilesets/",
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -131,38 +195,187 @@ def _resolve_value(raw: str, variables: dict[str, str], depth: int = 0) -> str |
         return literal
     if re.fullmatch(r"-?\d+(?:\.\d+)?", raw):
         return raw
-    if depth < 8 and re.fullmatch(r"[A-Za-z_$][\w$]*", raw):
-        return variables.get(raw)
+    if depth < 8 and raw == "window.location.href":
+        return ""
+    if depth < 8:
+        token = r'(?:[A-Za-z_$][\w$]*\.)*[A-Za-z_$][\w$]*|"(?:[^"\\]|\\.)*"'
+        if re.fullmatch(rf"(?:{token})(?:\s*\+\s*(?:{token}))*", raw):
+            values = []
+            for part in re.split(r"\s*\+\s*", raw):
+                literal = _js_string_literal(part)
+                if literal is not None:
+                    values.append(literal)
+                    continue
+                name = part.rsplit(".", 1)[-1]
+                value = variables.get(part, variables.get(name))
+                if value is None:
+                    return None
+                values.append(value)
+            return "".join(values)
     return None
+
+
+def _asset_table(text: str) -> tuple[int, int] | None:
+    candidates: list[tuple[int, int, int]] = []
+    direct = list(re.finditer(r"this\.(?:_assets|assets)\s*=\s*\{", text))
+    assignments = direct or list(
+        re.finditer(
+            r'\b[A-Za-z_$][\w$]*\s*=\s*(?P<open>\{)\s*'
+            r'(?:"(?:[^"\\]|\\.)*"|[A-Za-z_$][\w$]*)\s*:\s*\{',
+            text,
+        )
+    )
+    for match in assignments:
+        open_idx = match.end() - 1 if direct else match.start("open")
+        try:
+            close_idx = _find_matching_brace(text, open_idx)
+        except ValueError:
+            continue
+        table = text[open_idx : close_idx + 1]
+        score = len(re.findall(r'\btype\s*:\s*["\']', table))
+        if score >= (1 if direct else 2):
+            candidates.append((score, open_idx, close_idx))
+    if not candidates:
+        return None
+    _, open_idx, close_idx = max(candidates)
+    return open_idx, close_idx
+
+
+def _game_data_config(js_path: Path, src: str) -> tuple[str | None, str | None]:
+    path_match = re.search(r'\bgameDataPath\s*(?:=|:)\s*"([^"]+)"', src)
+    version_match = re.search(
+        r'\bgameDataVersion\s*(?:=|:)\s*(?:"([^"]+)"|(\d+))', src
+    )
+    data_path = path_match.group(1) if path_match else None
+    data_version = (
+        version_match.group(1) or version_match.group(2)
+        if version_match
+        else None
+    )
+
+    config_path = js_path.parent.parent / "assets" / "data" / "prodigy-game.json"
+    if config_path.is_file() and (not data_path or not data_version):
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        values = {
+            item.get("name"): item.get("value")
+            for item in config
+            if isinstance(item, dict)
+        }
+        data_path = data_path or values.get("gameDataPath")
+        data_version = data_version or values.get("gameDataVersion")
+    return data_path, str(data_version) if data_version is not None else None
+
+
+def _asset_folder(src: str, entries: dict[str, dict]) -> str:
+    match = re.search(r"\bASSET_FOLDER\s*(?:=|:)\s*[\"']([^\"']+)[\"']", src)
+    if match:
+        return match.group(1).strip("/")
+
+    route_pattern = "|".join(
+        re.escape(route.rstrip("/")) for route in ASSET_ROOT_ROUTES
+    )
+    roots = re.findall(
+        rf"""["']([A-Za-z0-9_-]+)/(?:{route_pattern})/["']""", src
+    )
+    if roots:
+        return max(roots, key=roots.count)
+
+    roots = []
+    for fields in entries.values():
+        base = fields.get("base", "").strip("/")
+        for route in ASSET_ROOT_ROUTES:
+            route = route.rstrip("/")
+            if base.endswith("/" + route):
+                root = base[: -(len(route) + 1)].strip("/")
+                if root:
+                    roots.append(root)
+                break
+    if roots:
+        return max(roots, key=roots.count)
+
+    roots = [
+        fields["base"].strip("/").split("/", 1)[0]
+        for fields in entries.values()
+        if fields.get("base", "").strip("/")
+        and fields["base"].strip("/").split("/", 1)[0]
+        not in {"assets", "audio", "fonts", "images"}
+    ]
+    return max(roots, key=roots.count) if roots else "v1"
+
+
+def _resolve_dynamic_data_url(
+    raw: str, src: str, data_path: str | None, data_version: str | None
+) -> str | None:
+    match = re.fullmatch(
+        r"[A-Za-z_$][\w$]*\.get(Data|Stores)URI\(\)", raw.strip()
+    )
+    if not match or not data_path:
+        return None
+
+    name = "data" if match.group(1) == "Data" else "stores"
+    method = re.search(
+        rf"(?:get{name.title()}URI\s*:\s*function|"
+        rf"prototype\.get{name.title()}URI\s*=\s*function)",
+        src,
+    )
+    method_text = src[method.start() : method.start() + 700] if method else ""
+    versioned_path = bool(
+        data_version
+        and "gameDataVersion" in method_text
+        and f"/{name}.json" in method_text
+    )
+    version_part = f"{data_version}/" if versioned_path else ""
+    return f"{data_path}{version_part}{name}.json"
 
 
 def parse_assets_source(js_path: Path) -> tuple[str, dict[str, dict]]:
     src = js_path.read_text(encoding="utf-8", errors="replace")
 
-    m = re.search(r'ASSETS_LOCATION"?\]?\s*=\s*"([^"]+)"', src)
-    if not m:
-        raise SystemExit(f"error: could not find GameConstants.Build.ASSETS_LOCATION in {js_path}")
-    assets_location = m.group(1)
+    m = re.search(
+        r'"GameConstants\.Build\.ASSETS_LOCATION"\s*:\s*"([^"]+)"', src
+    ) or re.search(r'ASSETS_LOCATION"?\]?\s*(?:=|:)\s*"([^"]+)"', src)
+    assets_location = m.group(1) if m else DEFAULT_ASSETS_LOCATION
+    data_path, data_version = _game_data_config(js_path, src)
 
-    fn = re.search(r"Prodigy\.Assets\s*=\s*function\s*\(\)\s*\{", src)
-    if not fn:
-        raise SystemExit(f"error: could not find the Prodigy.Assets table in {js_path}")
-    body_open = fn.end() - 1
-    body_close = _find_matching_brace(src, body_open)
-    body = src[body_open + 1 : body_close]
-
-    table_at = body.find("this._assets")
-    if table_at < 0:
-        raise SystemExit("error: Prodigy.Assets has no this._assets table")
-    brace_at = body.find("{", table_at)
+    table = _asset_table(src)
+    if not table:
+        raise SystemExit(
+            f"error: could not find a Prodigy asset table in {js_path}"
+        )
+    table_open, table_close = table
+    table_scope_start = 0
+    table_scope_end = len(src)
+    functions = re.finditer(
+        r"\bfunction\s*\([^)]*\)\s*\{", src[:table_open]
+    )
+    for candidate in reversed(list(functions)):
+        function_open = candidate.end() - 1
+        try:
+            function_close = _find_matching_brace(src, function_open)
+        except ValueError:
+            continue
+        if function_close >= table_close:
+            table_scope_start = function_open + 1
+            table_scope_end = function_close
+            break
+    table_scope = src[table_scope_start:table_scope_end]
+    brace_at = table_open - table_scope_start
+    table_close -= table_scope_start
 
     # Base-directory variables, e.g. x = "v1/atlases/".
     variables: dict[str, str] = {}
-    prelude = _strip_comments(body[:table_at])
+    folder = re.search(r'\bASSET_FOLDER\s*(?:=|:)\s*"([^"]+)"', src)
+    if folder:
+        variables["ASSET_FOLDER"] = folder.group(1)
+    prelude = _strip_comments(table_scope[:brace_at])
+    value_expr = (
+        r'(?:[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*|'
+        r'"(?:[^"\\]|\\.)*")'
+    )
     assignments = list(
         re.finditer(
-            r'(?:^|[,;{\s])(?:var\s+)?([A-Za-z_$][\w$]*)\s*=\s*'
-            r'("(?:[^"\\]|\\.)*"(?:\s*\+\s*"(?:[^"\\]|\\.)*")*)',
+            r"(?:^|[,;{\s])(?:var\s+)?([A-Za-z_$][\w$]*)\s*=\s*"
+            + f"({value_expr}(?:\\s*\\+\\s*{value_expr})*)",
             prelude,
         )
     )
@@ -179,11 +392,19 @@ def parse_assets_source(js_path: Path) -> tuple[str, dict[str, dict]]:
         if not changed:
             break
 
-    table_text = body[brace_at : _find_matching_brace(body, brace_at) + 1]
+    table_text = table_scope[brace_at : table_close + 1]
 
     entries: dict[str, dict] = {}
+    first_entry = re.search(
+        r'\n([ \t]+)(?:"((?:[^"\\]|\\.)*)"|([A-Za-z_$][\w$]*))\s*:\s*\{',
+        table_text,
+    )
+    if not first_entry:
+        return assets_location, entries
     entry_re = re.compile(
-        r'\n\t\t(?:"((?:[^"\\]|\\.)*)"|([A-Za-z_$][\w$]*))\s*:\s*\{'
+        r'\n'
+        + re.escape(first_entry.group(1))
+        + r'(?:"((?:[^"\\]|\\.)*)"|([A-Za-z_$][\w$]*))\s*:\s*\{'
     )
     for em in entry_re.finditer(table_text):
         raw_key = em.group(1)
@@ -193,11 +414,22 @@ def parse_assets_source(js_path: Path) -> tuple[str, dict[str, dict]]:
         obj = _strip_comments(table_text[obj_open + 1 : obj_close])
 
         fields: dict[str, str] = {}
+        value_token = (
+            r'(?:[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*(?:\(\))?|'
+            r'"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?)'
+        )
         for fm in re.finditer(
-            r'([A-Za-z_$][\w$]*)\s*:\s*("(?:[^"\\]|\\.)*"|[^,\n}]+)', obj
+            r'([A-Za-z_$][\w$]*)\s*:\s*('
+            + value_token
+            + rf'(?:\s*\+\s*{value_token})*|[^,\n}}]+)',
+            obj,
         ):
             name, raw = fm.group(1), fm.group(2).strip()
             value = _resolve_value(raw, variables)
+            if value is None:
+                value = _resolve_dynamic_data_url(
+                    raw, src, data_path, data_version
+                )
             if value is not None:
                 fields[name] = value
         if fields:
@@ -223,10 +455,16 @@ def _is_absolute(url: str) -> bool:
 
 
 def build_jobs(
-    assets_location: str, entries: dict[str, dict], want_types: set[str]
+    assets_location: str,
+    entries: dict[str, dict],
+    want_types: set[str],
+    asset_folder: str | None = None,
 ) -> tuple[list[dict], list[str]]:
     jobs: dict[str, dict] = {}
     problems: list[str] = []
+    normalized_want_types = {asset_type.lower() for asset_type in want_types}
+    normalized_asset_types = {asset_type.lower() for asset_type in ASSET_TYPES}
+    root = (asset_folder or _asset_folder("", entries)).strip("/")
 
     def add(asset_id: str, kind: str, url: str) -> None:
         if _is_absolute(url):
@@ -235,12 +473,25 @@ def build_jobs(
             full = assets_location + url
         rel = full[len(assets_location) :] if full.startswith(assets_location) else None
         if rel is None:
-            # Absolute override (jsDelivr etc.) -- keep the meaningful images/ or v1/ path.
+            # Keep recognizable asset paths from absolute overrides.
             m = re.search(r"/((?:images|v1)/.*)$", full)
-            rel = m.group(1) if m else None
+            if m:
+                rel = m.group(1)
+            else:
+                parts = urlparse(full)
+                route = re.search(r"/oldprodigy/[^/]+/(.*)$", parts.path)
+                if route:
+                    rel = route.group(1)
+                elif "/assets/" in parts.path:
+                    rel = "assets/" + parts.path.split("/assets/", 1)[1]
+                elif "/game/" in parts.path:
+                    rel = parts.path.split("/game/", 1)[1]
+                elif parts.netloc:
+                    rel = f"external/{parts.netloc}{parts.path}"
         if not rel:
             problems.append(f"{asset_id} ({kind}): cannot derive local path from {full}")
             return
+        rel = rel.split("?", 1)[0].split("#", 1)[0]
         rel = posixpath.normpath(rel)
         if rel.startswith("../") or rel == ".." or rel.startswith("/"):
             problems.append(f"{asset_id} ({kind}): unsafe local path {rel!r}")
@@ -249,44 +500,207 @@ def build_jobs(
 
     for asset_id, fields in entries.items():
         kind = fields.get("type", "")
-        if kind not in want_types:
-            if kind and kind not in ASSET_TYPES:
+        normalized_kind = kind.lower()
+        if not kind:
+            problems.append(f"{asset_id}: missing asset type")
+            continue
+        if normalized_kind not in normalized_want_types:
+            if normalized_kind not in normalized_asset_types:
                 problems.append(f"{asset_id}: unknown asset type {kind!r}")
             continue
         base = fields.get("base", "")
         v = fields.get("v", "")
 
-        if kind in {"json", "sprite", "spritesheet"}:
+        full_url = fields.get("fullURL")
+        if "fullURL" in fields and not full_url:
+            problems.append(f"{asset_id} ({kind}): empty fullURL")
+            continue
+        if full_url:
+            add(asset_id, kind, full_url)
+            continue
+
+        if normalized_kind in {"json", "script", "sprite", "spritesheet"}:
+            url = fields.get("url")
+            if not url:
+                if normalized_kind == "spritesheet" and v:
+                    filename = fields.get("filename") or asset_id
+                    add(
+                        asset_id,
+                        kind,
+                        f"{root}/spritesheets/{filename}/{v}/{filename}.png",
+                    )
+                    continue
+                if "url" not in fields:
+                    problems.append(f"{asset_id} ({kind}): missing url")
+                # Empty URLs are placeholders populated dynamically by the game.
+                continue
+            add(asset_id, kind, _combine(base, url))
+
+        elif normalized_kind in {"image", "images", "tileset-data", "tilesetdata"}:
             url = fields.get("url")
             if not url:
                 problems.append(f"{asset_id} ({kind}): missing url")
                 continue
             add(asset_id, kind, _combine(base, url))
 
-        elif kind == "atlas":
-            key = fields.get("key", asset_id)
+        elif normalized_kind == "atlas":
+            image_url, json_url = fields.get("url"), fields.get("json")
+            if image_url and json_url:
+                add(asset_id, kind, _combine(base, image_url))
+                add(asset_id, kind, _combine(base, json_url))
+                continue
+            key = fields.get("filename") or fields.get("key") or asset_id
             if not v:
                 problems.append(f"{asset_id} (atlas): missing v")
                 continue
-            prefix = _combine(base, f"{key}/{v}/{key}")
+            prefix = _combine(base or f"{root}/atlases/", f"{key}/{v}/{key}")
             add(asset_id, kind, prefix + ".png")
             add(asset_id, kind, prefix + ".json")
 
-        elif kind in {"sfx", "bgm"}:
+        elif normalized_kind in {"local", "localatlas"}:
+            key = fields.get("key", asset_id)
             if not v:
                 problems.append(f"{asset_id} ({kind}): missing v")
                 continue
-            stem = f"v1/audio/{asset_id}/{v}/{asset_id}"
+            prefix = _combine(base or "assets/images/", f"{key}/{v}/{key}")
+            add(asset_id, kind, prefix + ".png")
+            add(asset_id, kind, prefix + ".json")
+
+        elif normalized_kind == "singleimage":
+            if not v:
+                problems.append(f"{asset_id} (singleImage): missing v")
+                continue
+            filename = fields.get("filename") or asset_id
+            add(
+                asset_id,
+                kind,
+                f"{root}/single-images/{filename}/{v}/{filename}.png",
+            )
+
+        elif normalized_kind == "bitmapfont":
+            if not v:
+                problems.append(f"{asset_id} (bitmapFont): missing v")
+                continue
+            filename = fields.get("filename") or asset_id
+            stem = f"{root}/bitmap-fonts/{filename}/{v}/{filename}"
+            add(asset_id, kind, stem + ".png")
+            add(asset_id, kind, stem + ".xml")
+
+        elif normalized_kind in {"sfx", "bgm"}:
+            url = fields.get("url")
+            if url:
+                add(asset_id, kind, _combine(base, url))
+                continue
+            if not v:
+                problems.append(f"{asset_id} ({kind}): missing v")
+                continue
+            filename = fields.get("filename") or asset_id
+            stem = f"{root}/audio/{filename}/{v}/{filename}"
             add(asset_id, kind, stem + ".ogg")
             add(asset_id, kind, stem + ".mp3")
 
-        elif kind == "spine":
+        elif normalized_kind == "audio":
+            url = fields.get("url")
+            if url:
+                add(asset_id, kind, _combine(base, url))
+            else:
+                problems.append(f"{asset_id} ({kind}): missing url")
+
+        elif normalized_kind in {"tileset", "tiledmap", "streamedmap"}:
+            url = fields.get("url")
+            if url:
+                add(asset_id, kind, _combine(base, url))
+                continue
+            if not v:
+                problems.append(f"{asset_id} ({kind}): missing v")
+                continue
+            filename = fields.get("filename") or asset_id
+            folder = {
+                "tileset": "tilesets",
+                "tiledmap": "tiled-data",
+                "streamedmap": "data/game/streamed-map",
+            }[normalized_kind]
+            extension = ".png" if normalized_kind == "tileset" else ".json"
+            add(
+                asset_id,
+                kind,
+                f"{root}/{folder}/{filename}/{v}/{filename}{extension}",
+            )
+
+        elif normalized_kind == "spine":
+            json_url = fields.get("json") or fields.get("url")
+            if json_url:
+                add(asset_id, kind, _combine(base, json_url))
+                continue
             if not v:
                 problems.append(f"{asset_id} (spine): missing v")
                 continue
-            add(asset_id, kind, f"v1/spine/{asset_id}/{v}/{asset_id}.json")
+            filename = fields.get("filename") or asset_id
+            stem = f"{root}/spine/{filename}/{v}/{filename}"
+            add(asset_id, kind, stem + ".json")
+            add(asset_id, kind, stem + ".png")
+        else:
+            url = fields.get("url")
+            if url:
+                add(asset_id, kind, _combine(base, url))
+            else:
+                problems.append(f"{asset_id} ({kind}): unsupported asset type or missing url")
 
     return sorted(jobs.values(), key=lambda j: j["path"]), problems
+
+
+def _literal_asset_entries(src: str) -> dict[str, dict]:
+    """Find direct asset URLs and CDN-relative asset paths outside the asset table."""
+    entries: dict[str, dict] = {}
+    reference_re = re.compile(
+        r"(?:https?:)?//[^\s\"'()]+|"
+        r"(?:audio|fonts|images|v1)/[^\s\"'()]+",
+        re.IGNORECASE,
+    )
+    i = 0
+    while i < len(src):
+        if src.startswith("//", i):
+            newline = src.find("\n", i + 2)
+            i = len(src) if newline < 0 else newline + 1
+            continue
+        if src.startswith("/*", i):
+            close = src.find("*/", i + 2)
+            i = len(src) if close < 0 else close + 2
+            continue
+        quote = src[i]
+        if quote not in "\"'`":
+            i += 1
+            continue
+
+        start = i + 1
+        i = start
+        while i < len(src):
+            if src[i] == "\\":
+                i += 2
+            elif src[i] == quote:
+                break
+            else:
+                i += 1
+        raw = src[start:i].replace("\\/", "/")
+        if i < len(src):
+            i += 1
+
+        for reference in reference_re.findall(raw):
+            try:
+                parsed = urlparse(reference)
+            except ValueError:
+                continue
+            path = parsed.path
+            if Path(path).suffix.lower() not in ASSET_FILE_EXTENSIONS:
+                continue
+            absolute = parsed.scheme.lower() in {"http", "https"} or bool(parsed.netloc)
+            if not absolute and not path.startswith(ASSET_PATH_PREFIXES):
+                continue
+            entries[f"literal-{len(entries)}"] = {
+                "type": "image",
+                "fullURL": reference,
+            }
+    return entries
 
 
 # --------------------------------------------------------------------------- #
@@ -354,14 +768,24 @@ def _verify_file(path: Path) -> tuple[bool, str]:
     return True, ""
 
 
-def download_one(job: dict, out_dir: Path, force: bool, verify: bool) -> dict:
+def download_one(
+    job: dict,
+    out_dir: Path,
+    force: bool,
+    verify: bool,
+    skip_existing: bool = False,
+) -> dict:
     target = out_dir / job["path"]
     result = dict(job)
     result["status"] = "failed"
     result["error"] = ""
 
-    if target.exists() and not force:
-        if target.stat().st_size > 0:
+    if target.exists() and not force and skip_existing:
+        if verify:
+            valid, _ = _verify_file(target)
+        else:
+            valid = target.stat().st_size > 0
+        if valid:
             result["status"] = "skipped"
             return result
         target.unlink(missing_ok=True)
@@ -462,8 +886,20 @@ def main() -> int:
     ap.add_argument("--js", help="explicit path to game.min.js (version is inferred when inside oldprodigy/)")
     ap.add_argument("--jobs", type=int, default=8, help="parallel downloads (default: 8)")
     ap.add_argument("--types", help="comma-separated subset, e.g. atlas,json,sfx")
-    ap.add_argument("--base", help="override ASSETS_LOCATION for relative paths")
-    ap.add_argument("--force", action="store_true", help="re-download files that already exist")
+    ap.add_argument(
+        "--base",
+        help="asset base URL for relative paths (defaults to the value in game.min.js)",
+    )
+    ap.add_argument(
+        "--force",
+        action="store_true",
+        help="re-download existing files (default; retained for compatibility)",
+    )
+    ap.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="skip valid files that already exist",
+    )
     ap.add_argument("--dry-run", action="store_true", help="build the list but download nothing")
     ap.add_argument("--list-files", action="store_true", help="print every source/destination pair")
     ap.add_argument("--no-verify", action="store_true", help="skip magic-byte/JSON validation")
@@ -471,26 +907,43 @@ def main() -> int:
     args = ap.parse_args()
 
     js_path = find_game_js(args.version, args.js)
-    assets_location = args.base
+    js_source = js_path.read_text(encoding="utf-8", errors="replace")
     parsed_location, entries = parse_assets_source(js_path)
-    if not assets_location:
-        assets_location = parsed_location
+    asset_folder = _asset_folder(js_source, entries)
+    assets_location = args.base or parsed_location
     if not assets_location.endswith("/"):
         assets_location += "/"
     out_dir = output_dir_for(args.version, js_path)
 
-    want_types = ASSET_TYPES
+    version_types = {fields["type"] for fields in entries.values() if fields.get("type")}
+    want_types = version_types
     if args.types:
         want_types = {t.strip() for t in args.types.split(",") if t.strip()}
-        unknown = want_types - ASSET_TYPES
+        known_types = {kind.lower() for kind in ASSET_TYPES | version_types}
+        unknown = {t for t in want_types if t.lower() not in known_types}
         if unknown:
             raise SystemExit(f"error: unknown --types: {', '.join(sorted(unknown))}")
 
-    jobs, problems = build_jobs(assets_location, entries, want_types)
+    jobs, problems = build_jobs(
+        assets_location, entries, want_types, asset_folder=asset_folder
+    )
+    literal_entries = _literal_asset_entries(js_source)
+    literal_jobs, literal_problems = build_jobs(
+        assets_location, literal_entries, {"image"}
+    )
+    jobs_by_path = {job["path"]: job for job in jobs}
+    for job in literal_jobs:
+        jobs_by_path.setdefault(job["path"], job)
+    jobs = sorted(jobs_by_path.values(), key=lambda job: job["path"])
+    problems.extend(literal_problems)
 
     print(f"source : {js_path}")
     print(f"base   : {assets_location}")
-    print(f"assets : {len(entries)} entries -> {len(jobs)} files in {out_dir.resolve()}")
+    print(f"folder : {asset_folder}")
+    print(
+        f"assets : {len(entries)} table entries + {len(literal_jobs)} direct "
+        f"references -> {len(jobs)} files in {out_dir.resolve()}"
+    )
     if problems:
         print(f"warnings: {len(problems)}")
         for p in problems:
@@ -500,13 +953,14 @@ def main() -> int:
         for job in jobs:
             print(f"  {job['path']}\n    <- {job['url']}")
     if args.dry_run:
-        return 0
+        return 1 if problems else 0
 
     out_dir.mkdir(parents=True, exist_ok=True)
     manifest = {
         "version": args.version,
         "source": str(js_path),
         "assets_location": assets_location,
+        "asset_folder": asset_folder,
         "files": jobs,
     }
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -519,7 +973,13 @@ def main() -> int:
     started = time.time()
 
     def run(job: dict) -> dict:
-        return download_one(job, out_dir, args.force, not args.no_verify)
+        return download_one(
+            job,
+            out_dir,
+            args.force,
+            not args.no_verify,
+            skip_existing=args.skip_existing,
+        )
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
         futures = [pool.submit(run, job) for job in jobs]
@@ -550,8 +1010,11 @@ def main() -> int:
         f"{counts['failed']} failed ({total} total)"
     )
     print(f"output: {out_dir.resolve()}")
-    if failures:
-        print(f"failures: {out_dir / 'failed.txt'}")
+    if failures or problems:
+        if problems:
+            print("incomplete: one or more asset-table entries could not be mapped to files")
+        if failures:
+            print(f"failures: {out_dir / 'failed.txt'}")
         return 1
     return 0
 
